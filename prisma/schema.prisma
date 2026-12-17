@@ -1,0 +1,223 @@
+// Mega Fantasy Online — database schema (Postgres via Supabase)
+// Scope: trainer auth + cloud saves + global chat + mail + arena ranks + PvP replays +
+// auctions + guilds + world boss + per-user event-claim ledger. Catalog (species, moves,
+// items, stages) stays static on the client — decrypted from Mega Fantasy's Bag.db.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+/// Trainer account. Email optional (anonymous play allowed via username + password).
+model User {
+  id             BigInt   @id @default(autoincrement())
+  username       String   @unique @db.VarChar(32)
+  email          String?  @unique @db.VarChar(255)
+  passwordHash   String   @map("password_hash") @db.VarChar(255)
+  trainerName    String   @map("trainer_name") @db.VarChar(32)
+  vip            Int      @default(0)
+  level          Int      @default(1)
+  avatar         String?  @db.VarChar(64)
+  zone           Int      @default(1)                  // server/zone id
+  createdAt      DateTime @default(now()) @map("created_at")
+  lastSeenAt     DateTime @default(now()) @map("last_seen_at")
+
+  save           Save?
+  chatMessages   ChatMessage[]
+  sentMail       Mail[] @relation("MailFrom")
+  receivedMail   Mail[] @relation("MailTo")
+  listings       AuctionListing[] @relation("Seller")
+  bids           AuctionListing[] @relation("TopBidder")
+  arenaRank      ArenaRank?
+  pvpPlayerA     PvPMatch[] @relation("PlayerA")
+  pvpPlayerB     PvPMatch[] @relation("PlayerB")
+  guildMember    GuildMember?
+  eventClaims    EventClaim[]
+  wbContribs     WorldBossContribution[]
+
+  @@map("users")
+  @@index([zone, level])
+}
+
+/// One authoritative cloud save per user. Server is source of truth; client applies patches.
+model Save {
+  userId     BigInt   @id @map("user_id")
+  version    Int      @default(4)
+  data       Json                                       // full StateStore blob
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("saves")
+}
+
+/// Global / zone / guild chat. Soft-cap recent 500 per channel; older rows pruned by cron.
+model ChatMessage {
+  id         BigInt   @id @default(autoincrement())
+  channel    String   @db.VarChar(32)                   // world | zone:N | guild:N | private:A-B | system
+  userId     BigInt   @map("user_id")
+  content    String   @db.VarChar(500)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("chat_messages")
+  @@index([channel, createdAt(sort: Desc)])
+}
+
+/// Mail between players (and from system). Rewards embedded, claimed-once semantics.
+model Mail {
+  id         BigInt   @id @default(autoincrement())
+  fromId     BigInt?  @map("from_id")                   // null = system
+  toId       BigInt   @map("to_id")
+  subject    String   @db.VarChar(120)
+  body       String   @db.VarChar(2000)
+  rewards    Json?                                      // [{kind,qty,petId?}]
+  claimedAt  DateTime? @map("claimed_at")
+  readAt     DateTime? @map("read_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  expiresAt  DateTime? @map("expires_at")
+
+  from       User? @relation("MailFrom", fields: [fromId], references: [id], onDelete: SetNull)
+  to         User  @relation("MailTo",   fields: [toId],   references: [id], onDelete: Cascade)
+
+  @@map("mail")
+  @@index([toId, readAt, createdAt(sort: Desc)])
+}
+
+/// Auction House. One row per listing. Status transitions enforced in service layer.
+model AuctionListing {
+  id          BigInt   @id @default(autoincrement())
+  sellerId    BigInt   @map("seller_id")
+  itemType    String   @map("item_type") @db.VarChar(16)   // pet | item
+  itemId      Int      @map("item_id")
+  qty         Int      @default(1)
+  startPrice  Int      @map("start_price")
+  topBid      Int?     @map("top_bid")
+  topBidderId BigInt?  @map("top_bidder_id")
+  status      String   @default("active") @db.VarChar(16)  // active | sold | expired | cancelled
+  payload     Json?                                       // snapshot of pet IVs/break/moves if pet
+  createdAt   DateTime @default(now()) @map("created_at")
+  expiresAt   DateTime @map("expires_at")
+
+  seller      User  @relation("Seller",    fields: [sellerId],    references: [id], onDelete: Cascade)
+  topBidder   User? @relation("TopBidder", fields: [topBidderId], references: [id], onDelete: SetNull)
+
+  @@map("auction_listings")
+  @@index([status, expiresAt])
+  @@index([itemType, itemId, status])
+}
+
+/// Latest arena standing + defense team snapshot. One row per user per zone.
+model ArenaRank {
+  userId        BigInt   @id @map("user_id")
+  zone          Int
+  rank          Int
+  score         Int      @default(0)
+  defenseTeam   Json     @map("defense_team")                // [{petId, level, moves, ivs}]
+  lastDefendAt  DateTime? @map("last_defend_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("arena_ranks")
+  @@unique([zone, rank])
+  @@index([zone, score(sort: Desc)])
+}
+
+/// PvP match result + replay JSON (server-authoritative battle).
+model PvPMatch {
+  id          BigInt   @id @default(autoincrement())
+  playerAId   BigInt   @map("player_a_id")
+  playerBId   BigInt   @map("player_b_id")
+  winnerId    BigInt?  @map("winner_id")
+  mode        String   @default("ranked") @db.VarChar(16)    // ranked | friendly | tournament
+  replay      Json                                            // full turn-by-turn log
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  playerA     User @relation("PlayerA", fields: [playerAId], references: [id], onDelete: Cascade)
+  playerB     User @relation("PlayerB", fields: [playerBId], references: [id], onDelete: Cascade)
+
+  @@map("pvp_matches")
+  @@index([playerAId, createdAt(sort: Desc)])
+  @@index([playerBId, createdAt(sort: Desc)])
+}
+
+/// Guild (Legion).
+model Guild {
+  id         BigInt   @id @default(autoincrement())
+  name       String   @unique @db.VarChar(32)
+  leaderId   BigInt   @map("leader_id")
+  level      Int      @default(1)
+  techLevels Json     @map("tech_levels") @default("{}")        // {tech_id: level}
+  buildingLv Json     @map("building_lv") @default("{}")
+  bulletin   String?  @db.VarChar(500)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  members    GuildMember[]
+
+  @@map("guilds")
+}
+
+model GuildMember {
+  userId    BigInt   @id @map("user_id")
+  guildId   BigInt   @map("guild_id")
+  role      String   @default("member") @db.VarChar(16)        // leader | officer | member
+  joinedAt  DateTime @default(now()) @map("joined_at")
+  weeklyContribution Int @default(0) @map("weekly_contribution")
+
+  user      User  @relation(fields: [userId],  references: [id], onDelete: Cascade)
+  guild     Guild @relation(fields: [guildId], references: [id], onDelete: Cascade)
+
+  @@map("guild_members")
+  @@index([guildId, role])
+}
+
+/// Shared World Boss HP + per-user contributions.
+model WorldBossState {
+  id              BigInt   @id @default(autoincrement())
+  bossId          Int      @map("boss_id")
+  zone            Int
+  currentHp       BigInt   @map("current_hp")
+  maxHp           BigInt   @map("max_hp")
+  startedAt       DateTime @default(now()) @map("started_at")
+  endedAt         DateTime? @map("ended_at")
+  status          String   @default("alive") @db.VarChar(16)    // alive | defeated | expired
+  contributions   WorldBossContribution[]
+
+  @@map("world_boss_state")
+  @@index([zone, status, startedAt(sort: Desc)])
+}
+
+model WorldBossContribution {
+  id            BigInt   @id @default(autoincrement())
+  bossStateId   BigInt   @map("boss_state_id")
+  userId        BigInt   @map("user_id")
+  damage        BigInt   @default(0)
+  lastHitAt     DateTime @default(now()) @map("last_hit_at")
+
+  bossState     WorldBossState @relation(fields: [bossStateId], references: [id], onDelete: Cascade)
+  user          User           @relation(fields: [userId],      references: [id], onDelete: Cascade)
+
+  @@map("world_boss_contributions")
+  @@unique([bossStateId, userId])
+  @@index([bossStateId, damage(sort: Desc)])
+}
+
+/// Per-user, per-event claim ledger. Enforces claim-once semantics across devices.
+model EventClaim {
+  userId         BigInt   @map("user_id")
+  eventKey       String   @map("event_key") @db.VarChar(64)
+  count          Int      @default(1)
+  lastClaimedAt  DateTime @default(now()) @map("last_claimed_at")
+
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, eventKey])
+  @@map("event_claims")
+}
